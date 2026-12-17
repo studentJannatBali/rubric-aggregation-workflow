@@ -1,0 +1,381 @@
+{
+  "name": "Rubric Aggregation Workflow",
+  "nodes": [
+    {
+      "parameters": {
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "value": "1AVjBzthpQqcGRiI",
+          "mode": "list",
+          "cachedResultName": "processed_events",
+          "cachedResultUrl": "/projects/gHFijZDU44rAtI07/datatables/1AVjBzthpQqcGRiI"
+        },
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "event_id",
+              "keyValue": "={{ $json.body.event_id }}"
+            }
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        -560,
+        544
+      ],
+      "id": "009ac736-3cff-4d69-8a3a-ab6c568c69e9",
+      "name": "Check Duplicate",
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "jsCode": "const body = $('Webhook').first().json.body || {};\n// rows found in processed_events for this event_id (empty item if none)\nconst found = $input.all().filter(i => i.json && i.json.event_id);\n\nconst out = { event_id: body.event_id || \"Unknown\", submission_id: body.submission_id || null };\nconst reject = (reason) => [{ json: { ...out, status: \"rejected\", reason } }];\n\n// 1) VALIDATION\nif (!body.event_id) return reject(\"event_id is missing\");\nif (!body.submission_id) return reject(\"submission_id is missing\");\nif (!Array.isArray(body.reviewers) || body.reviewers.length === 0) return reject(\"At least one reviewer is required\");\n\nfor (const r of body.reviewers) {\n  for (const k of [\"quality\", \"creativity\", \"accuracy\"]) {\n    if (typeof r[k] !== \"number\") return reject(`${k} must be a number for every reviewer`);\n    if (r[k] < 0 || r[k] > 10) return reject(`${k} must be between 0 and 10`);\n  }\n}\n\n// 2) DUPLICATE CHECK\nif (found.length > 0) {\n  return [{ json: { ...out, status: \"duplicate\", reason: \"event_id already processed, so it is skipped\" } }];\n}\n\n// 3) WEIGHTED SCORE\nconst W = { quality: 0.4, creativity: 0.3, accuracy: 0.3 };\nconst reviewer_scores = body.reviewers.map(r => ({\n  reviewer_id: r.reviewer_id,\n  weighted_score: Number((r.quality * W.quality + r.creativity * W.creativity + r.accuracy * W.accuracy).toFixed(2))\n}));\nconst final_score = Number((reviewer_scores.reduce((s, r) => s + r.weighted_score, 0) / reviewer_scores.length).toFixed(2));\n\n// 4) DECISION\nlet decision = \"Reject\";\nif (final_score >= 7.5) decision = \"Pass\";\nelse if (final_score >= 5) decision = \"Review\";\n\nreturn [{\n  json: {\n    ...out,\n    status: \"ok\",\n    reviewer_scores,\n    final_score,\n    decision,\n    fail_times: Number(body.fail_times || 0),   // test helper for the mock connector\n    approval_url: $execution.resumeUrl           // open this URL in browser to approve\n  }\n}];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -352,
+        544
+      ],
+      "id": "9b421a9c-e96d-4e0c-9991-fd3bab19d873",
+      "name": "Validate & Score"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 3
+          },
+          "conditions": [
+            {
+              "id": "s1-c1",
+              "leftValue": "={{ $json.status === 'ok' }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        -144,
+        544
+      ],
+      "id": "a3234543-6085-42d9-a733-09e13b3c853c",
+      "name": "Is OK?"
+    },
+    {
+      "parameters": {
+        "jsCode": "const d = $input.first().json;\nreturn [{\n  json: {\n    file_name: `${d.status}_log_${d.event_id}_${Date.now()}.json`,\n    event_id: d.event_id,\n    status: d.status === \"rejected\" ? \"Rejected\" : \"Duplicate Skipped\",\n    reason: d.reason,\n    timestamp: new Date().toISOString()\n  }\n}];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        64,
+        688
+      ],
+      "id": "b72c10fd-c4c5-448f-9d36-0fe2e2abcf7e",
+      "name": "Log Skipped Event"
+    },
+    {
+      "parameters": {
+        "jsCode": "const d = $('Validate & Score').first().json;\nconst MAX_ATTEMPTS = 3;           // bounded retries\nconst attempts = [];\nlet success = false;\n\nfor (let i = 1; i <= MAX_ATTEMPTS; i++) {\n  const ok = i > d.fail_times;    // MOCK connector: fails while attempt <= fail_times\n  attempts.push({ attempt: i, result: ok ? \"success\" : \"failed\", time: new Date().toISOString() });\n  if (ok) { success = true; break; }\n}\n\nreturn [{\n  json: {\n    file_name: `final_log_${d.event_id}_${Date.now()}.json`,\n    event_id: d.event_id,\n    submission_id: d.submission_id,\n    status: success ? \"Completed\" : \"Failed\",\n    reviewer_scores: d.reviewer_scores,\n    final_score: d.final_score,\n    decision: d.decision,\n    approval: \"Approved by human\",\n    attempts: attempts.length,\n    attempt_details: attempts,\n    note: success\n      ? \"Mock notification sent (simulated, no real external action)\"\n      : \"Max 3 attempts reached, mock service still failing\",\n    timestamp: new Date().toISOString()\n  }\n}];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        480,
+        448
+      ],
+      "id": "3dc37612-1acd-4de3-bf63-796c8d7a8286",
+      "name": "Mock Send + Retry + Log"
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "rubric-aggregation",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        -768,
+        544
+      ],
+      "id": "2d862192-ca48-405b-b729-4711fa14e257",
+      "name": "Webhook",
+      "webhookId": "5ac490a5-fa0a-4a24-9263-4eca7b01bdc9"
+    },
+    {
+      "parameters": {
+        "resume": "webhook",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        64,
+        448
+      ],
+      "id": "29814f37-7181-4b7f-b36a-1513bb8eadc7",
+      "name": "Human Approval",
+      "webhookId": "b1000001-0000-4000-8000-0000000000a1"
+    },
+    {
+      "parameters": {
+        "dataTableId": {
+          "__rl": true,
+          "value": "1AVjBzthpQqcGRiI",
+          "mode": "list",
+          "cachedResultName": "processed_events",
+          "cachedResultUrl": "/projects/gHFijZDU44rAtI07/datatables/1AVjBzthpQqcGRiI"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "event_id": "={{ $('Is OK?').item.json.event_id }}"
+          },
+          "matchingColumns": [
+            "event_id"
+          ],
+          "schema": [
+            {
+              "id": "event_id",
+              "displayName": "event_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        272,
+        448
+      ],
+      "id": "ce19545d-cc04-41c6-b477-a3d6e866ad67",
+      "name": "Mark Processed"
+    },
+    {
+      "parameters": {
+        "operation": "toJson",
+        "options": {
+          "fileName": "={{ $json.file_name }}"
+        }
+      },
+      "type": "n8n-nodes-base.convertToFile",
+      "typeVersion": 1.1,
+      "position": [
+        688,
+        544
+      ],
+      "id": "165fe158-9e71-45ac-9dbf-b555cca373f2",
+      "name": "Convert to File"
+    },
+    {
+      "parameters": {
+        "operation": "write",
+        "fileName": "=C:\\Users\\janna\\.n8n-files\\{{ $binary.data.fileName }}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.readWriteFile",
+      "typeVersion": 1.1,
+      "position": [
+        896,
+        544
+      ],
+      "id": "01a717e0-d51f-46df-ac1c-b0eed09ab394",
+      "name": "Read/Write Files from Disk"
+    }
+  ],
+  "pinData": {
+    "Webhook": [
+      {
+        "json": {
+          "headers": {
+            "host": "briskness-pagan-stamp.ngrok-free.dev",
+            "user-agent": "Mozilla/5.0 (Windows NT; Windows NT 10.0; en-IN) WindowsPowerShell/5.1.26100.10248",
+            "content-length": "793",
+            "content-type": "application/json",
+            "x-forwarded-for": "2409:40d1:1511:e505:1014:ff8f:311:2a40",
+            "x-forwarded-host": "briskness-pagan-stamp.ngrok-free.dev",
+            "x-forwarded-proto": "https",
+            "accept-encoding": "gzip"
+          },
+          "params": {},
+          "query": {},
+          "body": {
+            "event_id": "EVT001",
+            "submission_id": "SUB001",
+            "reviewers": [
+              {
+                "reviewer_id": "R1",
+                "quality": 8,
+                "creativity": 7,
+                "accuracy": 9
+              },
+              {
+                "reviewer_id": "R2",
+                "quality": 9,
+                "creativity": 8,
+                "accuracy": 8
+              },
+              {
+                "reviewer_id": "R3",
+                "quality": 7,
+                "creativity": 9,
+                "accuracy": 8
+              }
+            ]
+          },
+          "webhookUrl": "https://briskness-pagan-stamp.ngrok-free.dev/webhook-test/rubric-aggregation",
+          "executionMode": "test"
+        },
+        "pairedItem": {
+          "item": 0
+        }
+      }
+    ]
+  },
+  "connections": {
+    "Check Duplicate": {
+      "main": [
+        [
+          {
+            "node": "Validate & Score",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate & Score": {
+      "main": [
+        [
+          {
+            "node": "Is OK?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is OK?": {
+      "main": [
+        [
+          {
+            "node": "Human Approval",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log Skipped Event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mock Send + Retry + Log": {
+      "main": [
+        [
+          {
+            "node": "Convert to File",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Skipped Event": {
+      "main": [
+        [
+          {
+            "node": "Convert to File",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Webhook": {
+      "main": [
+        [
+          {
+            "node": "Check Duplicate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Human Approval": {
+      "main": [
+        [
+          {
+            "node": "Mark Processed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mark Processed": {
+      "main": [
+        [
+          {
+            "node": "Mock Send + Retry + Log",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Convert to File": {
+      "main": [
+        [
+          {
+            "node": "Read/Write Files from Disk",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate",
+    "availableInMCP": false
+  },
+  "versionId": "1ab029c3-1edd-4271-b2d6-bbde7bd0521c",
+  "meta": {
+    "instanceId": "3da4aa938db170e6ba7a028570d9c9069fa7f43bc53480b507bc25ca4b3372c5"
+  },
+  "id": "wpzlIzGGEFwLAWzl",
+  "tags": []
+}
